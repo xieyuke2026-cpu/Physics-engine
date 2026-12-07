@@ -979,5 +979,41 @@ function poolWorld() {
     e.describeConstraints()[0].bodyB === nb.plugin.pe.id && e.describeConstraints()[0].length === 100);
 }
 
+/* --- 1.80: the collision-start callback is per contact point of a NEW
+   pair, and only fires again after the pair separates ------------------- */
+{
+  const e = new NativeEngine({ enableSleeping: false });
+  e.addBody({ kind: 'rect', x: 400, y: 560, width: 800, height: 40, isStatic: true });
+  const ball = e.addBody({ kind: 'circle', x: 400, y: 200, radius: 18, restitution: 0 });
+  let hits = 0;
+  e.onCollision(() => { hits++; });
+  step(e, 240);                       // fall, land, come to rest
+  const landed = hits;
+  check('1.80: a new contact fires the collision callback', landed > 0, `hits=${landed}`);
+  step(e, 120);                       // still resting on the same contact
+  check('1.80: a persistent pair does not re-fire the callback', hits === landed, `${landed} -> ${hits}`);
+  e.setPosition(ball, 400, 120);
+  e.setVelocity(ball, 0, 0);
+  step(e, 120);                       // bounce off, then land again
+  check('1.80: a separated pair fires again when it re-touches', hits > landed, `${landed} -> ${hits}`);
+}
+
+/* --- 1.80: a fully sleeping scene keeps its pose and its contacts ------ */
+{
+  const e = new NativeEngine({ enableSleeping: true });
+  e.addBody({ kind: 'rect', x: 400, y: 560, width: 800, height: 40, isStatic: true });
+  const a = e.addBody({ kind: 'rect', x: 380, y: 530, width: 40, height: 40, friction: 0.6 });
+  const b = e.addBody({ kind: 'rect', x: 420, y: 530, width: 40, height: 40, friction: 0.6 });
+  step(e, 900);                       // settle and fall asleep
+  check('1.80: settled stack is asleep before the skip', a.isSleeping && b.isSleeping,
+    `${a.isSleeping}/${b.isSleeping}`);
+  const snap = [a.position.x, a.position.y, a.angle, b.position.x, b.position.y, b.angle];
+  step(e, 120);
+  const after = [a.position.x, a.position.y, a.angle, b.position.x, b.position.y, b.angle];
+  check('1.80: a fully sleeping step moves nothing', snap.every((v, i) => v === after[i]),
+    `${snap.map((v) => v.toFixed(3))} -> ${after.map((v) => v.toFixed(3))}`);
+  check('1.80: the sleeping scene still reports its contacts', e.stats.contacts > 0, `contacts=${e.stats.contacts}`);
+}
+
 console.log(`\nNativeEngine tests: ${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);
