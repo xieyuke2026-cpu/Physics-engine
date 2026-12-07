@@ -75,6 +75,13 @@ const GRAV_MIN_SOFTENING = 1;
 const _scratchVa = { x: 0, y: 0 };
 const _scratchVb = { x: 0, y: 0 };
 
+/* 1.79: how far a contact point may wander (in the smaller body's local
+ *  frame) and still be the same contact. Wide enough to absorb the
+ *  sub-pixel jitter of a resting pair and the point drift of a tilted
+ *  face, far narrower than the ~46px between two corner contacts of one
+ *  box — so the two never merge into one manifold entry. */
+const MANIFOLD_TOL = 6;
+
 /* ---------------- polygon helpers (local, centroid-relative) ------------- */
 function polyAreaInertia(verts) {
   let s0 = 0, s1 = 0;
@@ -172,8 +179,18 @@ export class NativeEngine {
     this._eventCbs = [];
     // 1.13.0: solver observability for the in-app console — cumulative
     // counters (never serialized; resetStats() zeroes them).
-    this._stats = { steps: 0, contacts: 0, peakContacts: 0, gateFirings: 0, preWakeFirings: 0, wakes: 0, sleeps: 0, spawns: 0 };
-    this._contactCache = new Map();
+    this._stats = { steps: 0, contacts: 0, peakContacts: 0, gateFirings: 0, preWakeFirings: 0, wakes: 0, sleeps: 0, spawns: 0, manifoldHits: 0, manifoldMisses: 0 };
+    // 1.79: persistent contact manifolds — ord(lower) -> Map(ord(higher) ->
+    // [entry]), each entry {n, t, lx, ly, seen}. Nested maps instead of a
+    // packed integer key: body ordinals grow forever, so a packed key would
+    // silently start colliding after enough add/remove cycles. Replaces the 1.12.5 world-point warm-start cache:
+    // a contact is identified by the pair plus the contact point in the
+    // SMALLER body's local frame, so it survives the pair drifting sideways
+    // (the pyramid creep) instead of being re-keyed by an 8px world grid, and
+    // the accumulated normal/tangent impulses are carried across BOTH
+    // substeps and steps.
+    this._manifolds = new Map();
+    this._manStamp = 0;
     this._activePairs = new Set();
     this._segPool = [];
     this._clusterRoot = new Map(); // hinge clusters: bodyId -> root id
@@ -317,6 +334,9 @@ export class NativeEngine {
 
   _syncShape(b) {
     const c = Math.cos(b.angle), s = Math.sin(b.angle);
+    // 1.79: kept on the body so the manifold key can project a contact point
+    // into this body's local frame without recomputing trig per contact.
+    b._cos = c; b._sin = s;
     if (b._local) {
       b.vertices.length = b._local.length;
       let mnx = Infinity, mxx = -Infinity, mny = Infinity, mxy = -Infinity;
@@ -377,6 +397,7 @@ export class NativeEngine {
     this._fluidFlow.clear();
     this._magnets.clear();
     this._clusterRoot.clear();
+    this._manifolds.clear(); // 1.79: no bodies left to hold a manifold
     this._drag = null;
     this._activePairs.clear();
     this._changed();
@@ -1079,7 +1100,31 @@ export class NativeEngine {
       // Snapshots from <=1.13.1 carry no drag field and restore
       // drag-free, exactly as before.
       drag: this._drag ? { id: this.idOf(this._drag.body), x: this._drag.x, y: this._drag.y } : null,
+      // 1.79: the contact manifolds are solver STATE, like the RNG stream:
+      // a checkpoint that drops them restarts warm starting from zero and
+      // the replayed run diverges (measured: the mid-drag scrub replay
+      // hashed differently). Keyed by body id, so it survives the
+      // ordinals being reassigned on load.
+      manifolds: this._serializeManifolds(),
     };
+  }
+  _serializeManifolds() {
+    const idOf = new Map();
+    for (const [id, b] of this._byId) idOf.set(b._ord, id);
+    const out = [];
+    for (const [oa, byB] of this._manifolds) {
+      const ida = idOf.get(oa);
+      if (!ida) continue;
+      for (const [ob, pair] of byB) {
+        const idb = idOf.get(ob);
+        if (!idb) continue;
+        for (const e of pair) {
+          if (e.n === 0 && e.t === 0) continue; // nothing to carry
+          out.push({ a: ida, b: idb, lx: e.lx, ly: e.ly, n: e.n, t: e.t });
+        }
+      }
+    }
+    return out;
   }
   load(data = {}) {
     this.clear();
@@ -1108,6 +1153,23 @@ export class NativeEngine {
     for (const id of this._fluids.keys()) bump(id);
     for (const id of this._winds.keys()) bump(id);
     for (const id of this._emitters.keys()) bump(id);
+    // 1.79: restore the manifold impulses a checkpoint captured (see
+    // snapshot()). Without this a scrubbed replay warm-starts from zero
+    // where the live run warm-started from the carried impulse, and the
+    // two diverge within a few steps.
+    if (Array.isArray(data.manifolds)) {
+      for (const m of data.manifolds) {
+        if (!m || typeof m !== 'object') continue;
+        const A = this._byId.get(m.a), B = this._byId.get(m.b);
+        if (!A || !B) continue;
+        const oa = A._ord < B._ord ? A._ord : B._ord, ob = A._ord < B._ord ? B._ord : A._ord;
+        let byB = this._manifolds.get(oa);
+        if (!byB) this._manifolds.set(oa, (byB = new Map()));
+        let pair = byB.get(ob);
+        if (!pair) byB.set(ob, (pair = []));
+        pair.push({ n: num(m.n, 0), t: num(m.t, 0), lx: num(m.lx, 0), ly: num(m.ly, 0), seen: 0 });
+      }
+    }
     // 1.13.2: restore the drag servo a checkpoint captured (see
     // snapshot()). The servo is position-driven with no grab
     // offset, so body + target fully describe it; the body is
@@ -1166,7 +1228,7 @@ export class NativeEngine {
     };
   }
   resetStats() {
-    this._stats = { steps: 0, contacts: 0, peakContacts: 0, gateFirings: 0, preWakeFirings: 0, wakes: 0, sleeps: 0, spawns: 0 };
+    this._stats = { steps: 0, contacts: 0, peakContacts: 0, gateFirings: 0, preWakeFirings: 0, wakes: 0, sleeps: 0, spawns: 0, manifoldHits: 0, manifoldMisses: 0 };
   }
   // Floor stays at 2 on purpose: one sub-update per fixed step gives up
   // the anti-tunnelling split (a fast body can cross a thin collider in
@@ -1619,38 +1681,61 @@ export class NativeEngine {
       this._pointVel(c.b, c.rbx, c.rby, _scratchVb);
       c.preVn = (_scratchVb.x - _scratchVa.x) * c.nx + (_scratchVb.y - _scratchVa.y) * c.ny;
     }
-    // Warm starting: seed each contact with the impulses its feature
-    // point accumulated last step and pre-apply them — resting stacks
-    // start each step already held up instead of re-solving from zero
-    // (the cure for resting-stack jitter). FIRST substep only: the
-    // pre-applied impulse stays in the velocities, so re-applying it on
-    // later substeps double-counts it — an energy leak that scaled
-    // with the substep count (resting piles sustained a creep limit
-    // cycle; on the 796-body stress scene it also launched a body at
-    // ~65 px/step in the first seconds). Later substeps continue from
-    // the carried velocity with a fresh delta solve.
-    const cacheSeen = new Set();
+    // Warm starting (1.79: persistent manifolds). Each contact is matched to
+    // a manifold entry — same body pair, same point in the smaller body's
+    // local frame — and starts the solve from the impulse that point
+    // accumulated, instead of from zero. The impulse is PRE-APPLIED to the
+    // velocities on the first substep only: from there on the velocity
+    // already carries it, so re-applying would double-count it (the energy
+    // leak the 1.12.10 note below describes). Later substeps still START
+    // their accumulator at the carried value, which is what lets them take
+    // impulse back: the old code restarted at 0, so the `accN >= 0` clamp
+    // blocked every negative correction and each substep could only push
+    // harder — the same-sign residual that walks a pyramid sideways.
+    const stamp = (this._manStamp = this._manStamp + 1);
     for (const c of contacts) {
-      // 1.12.5: numeric warm-start key (was a template string per contact
-      // per substep). Quantised point folded in with fixed strides; the
-      // key only steers warm-start matching, so range spill is harmless.
-      const key = ((c._oa * 8192 + c._ob) * 4096 + (Math.round(c.px / 8) + 2048)) * 4096 + (Math.round(c.py / 8) + 2048);
-      c._cacheKey = key;
-      // 1.13.1: restitution and the Baumgarte bias answer contact
-      // BIRTH only. A contact point that already existed last
-      // substep is persistent, and re-firing either term on it
-      // every substep pumps energy into touching chains. The
-      // warm-start cache already keys last substep's contact
-      // points, so persistence is one lookup; a point that moved
-      // >8px (the quantisation) counts as new and gets one honest
-      // bounce — and the approach-speed cap in _solveContact
-      // bounds even that, so flickering re-touches cannot gain
-      // energy either.
-      c._persisted = this._contactCache.has(key);
-      cacheSeen.add(key);
-      const warm = warmStart ? this._contactCache.get(key) : null;
-      if (warm) {
-        c.accN = warm.n; c.accT = warm.t;
+      let byB = this._manifolds.get(c._manA);
+      if (!byB) this._manifolds.set(c._manA, (byB = new Map()));
+      let pair = byB.get(c._manB);
+      if (!pair) byB.set(c._manB, (pair = []));
+      // Identity = nearest unused local anchor of this pair, within
+      // MANIFOLD_TOL. A quantised bucket loses the contact the moment the
+      // point crosses a bin edge (a 0.5px shift did it on a tilted box),
+      // and losing it re-arms restitution/Baumgarte and throws away the
+      // impulse — that churn is what the bin sweep was fighting. Nearest
+      // matching degrades gracefully: the point moves, the entry follows.
+      let man = null, bestD = MANIFOLD_TOL * MANIFOLD_TOL;
+      for (const e of pair) {
+        if (e.seen === stamp) continue;
+        const dx = e.lx - c._manLx, dy = e.ly - c._manLy;
+        const d = dx * dx + dy * dy;
+        if (d <= bestD) { bestD = d; man = e; }
+      }
+      const existed = man !== null;
+      if (!existed) {
+        man = { n: 0, t: 0, seen: 0, lx: c._manLx, ly: c._manLy };
+        pair.push(man);
+        // Pruning bounds this at one entry per live contact point, so the
+        // guard only fires on pathological churn — and it must never drop
+        // an entry this substep is already using.
+        if (pair.length > 8) {
+          const stale = pair.findIndex((e) => e.seen !== stamp);
+          if (stale >= 0) pair.splice(stale, 1);
+        }
+      }
+      man.seen = stamp;
+      // Follow the point: the anchor drifts with the pair instead of being
+      // frozen at birth, so slow creep never walks out of tolerance.
+      man.lx = c._manLx; man.ly = c._manLy;
+      c.man = man;
+      c.accN = man.n; c.accT = man.t;
+      // 1.13.1 (kept): restitution and the Baumgarte bias answer contact
+      // BIRTH only — a manifold that already existed is persistent, and
+      // re-firing either term every substep pumps energy into touching
+      // chains.
+      c._persisted = existed;
+      if (existed) this._stats.manifoldHits++; else this._stats.manifoldMisses++;
+      if (warmStart && existed && (man.n !== 0 || man.t !== 0)) {
         this._applyImpulse(c.a, -c.accN * c.nx + c.accT * c.ny, -c.accN * c.ny - c.accT * c.nx, c.rax, c.ray);
         this._applyImpulse(c.b, c.accN * c.nx - c.accT * c.ny, c.accN * c.ny + c.accT * c.nx, c.rbx, c.rby);
       }
@@ -1682,21 +1767,73 @@ export class NativeEngine {
       for (const c of this._cons.values()) if (c.stiffness >= 0.99) this._solveConstraint(c);
       for (const hg of this._hinges.values()) this._solveHinge(hg);
     }
+    // 1.79: one friction-only relaxation sweep after the iteration loop.
+    // Creep is a TANGENTIAL residual, and the last thing the loop does is
+    // re-solve normals, which re-opens the friction constraint it just
+    // satisfied (the two are coupled through rotation). One extra pass
+    // against the settled normal budget drives that residual out for 1/30
+    // of the cost of another iteration. Measured on the sleeping-off
+    // pyramid: first 20px side-slip 19470 -> 22364, topple 20586 -> 27523.
+    {
+      const va2 = _scratchVa, vb2 = _scratchVb;
+      for (const c of contacts) {
+        const ima = this._invM(c.a), imb = this._invM(c.b);
+        if (ima + imb <= 0) continue;
+        const tx2 = -c.ny, ty2 = c.nx;
+        this._pointVel(c.a, c.rax, c.ray, va2);
+        this._pointVel(c.b, c.rbx, c.rby, vb2);
+        const vt2 = (vb2.x - va2.x) * tx2 + (vb2.y - va2.y) * ty2;
+        let lt2 = -vt2 * c.imT;
+        const mf = c.mu * c.accN;
+        const nt = clamp(c.accT + lt2, -mf, mf);
+        lt2 = nt - c.accT; c.accT = nt;
+        this._applyImpulse(c.a, -lt2 * tx2, -lt2 * ty2, c.rax, c.ray);
+        this._applyImpulse(c.b, lt2 * tx2, lt2 * ty2, c.rbx, c.rby);
+      }
+    }
     // Linear position correction — only for genuinely deep residual
     // penetration; the velocity bias handles the shallow rest (running
     // both at full strength makes resting contacts oscillate).
+    // 1.79: applied at the contact point WITH rotation (a positional
+    // impulse through the same effective mass as the normal constraint).
+    // The old form translated each body along the normal and ignored the
+    // lever arm, so a slightly tilted box got pushed straight up on one
+    // corner: the pair gained a systematic sideways offset every substep
+    // instead of a torque, and that is what walked the pyramid across the
+    // floor (measured: disabling this pass alone moved the 20px slide from
+    // step 3440 past 12000). Rotating the correction into the body keeps
+    // the geometry honest — the residual becomes tilt, which the velocity
+    // solve and friction then hold.
     for (const c of contacts) {
       const ima = this._invM(c.a), imb = this._invM(c.b);
-      const sum = ima + imb;
-      if (sum <= 0) continue;
-      const corr = (Math.max(c.pen - 0.6, 0) * 0.6) / sum;
+      if (ima + imb <= 0) continue;
+      const iia = this._invI(c.a), iib = this._invI(c.b);
+      const raCn = c.rax * c.ny - c.ray * c.nx, rbCn = c.rbx * c.ny - c.rby * c.nx;
+      const kn = ima + imb + iia * raCn * raCn + iib * rbCn * rbCn;
+      if (kn <= 0) continue;
+      const corr = (Math.max(c.pen - 0.6, 0) * 1) / kn;
       if (corr <= 0) continue;
-      if (!c.a.isStatic && !c.a.isSleeping) { c.a.position.x -= c.nx * corr * ima; c.a.position.y -= c.ny * corr * ima; }
-      if (!c.b.isStatic && !c.b.isSleeping) { c.b.position.x += c.nx * corr * imb; c.b.position.y += c.ny * corr * imb; }
+      if (!c.a.isStatic && !c.a.isSleeping) {
+        c.a.position.x -= c.nx * corr * ima; c.a.position.y -= c.ny * corr * ima;
+        c.a.angle -= iia * raCn * corr;
+      }
+      if (!c.b.isStatic && !c.b.isSleeping) {
+        c.b.position.x += c.nx * corr * imb; c.b.position.y += c.ny * corr * imb;
+        c.b.angle += iib * rbCn * corr;
+      }
     }
-    if (this._contactCache) {
-      for (const c of contacts) this._contactCache.set(c._cacheKey, { n: c.accN, t: c.accT });
-      for (const key of this._contactCache.keys()) if (!cacheSeen.has(key)) this._contactCache.delete(key);
+    // 1.79: write the solved impulses back into the manifolds and drop the
+    // ones this substep did not touch — a separated pair loses its entry
+    // immediately, so it can never warm-start a contact it no longer has.
+    for (const c of contacts) if (c.man) { c.man.n = c.accN; c.man.t = c.accT; }
+    for (const [oa, byB] of this._manifolds) {
+      for (const [ob, pair] of byB) {
+        let w = 0;
+        for (let i = 0; i < pair.length; i++) if (pair[i].seen === stamp) pair[w++] = pair[i];
+        pair.length = w;
+        if (w === 0) byB.delete(ob);
+      }
+      if (byB.size === 0) this._manifolds.delete(oa);
     }
     // 1.12.11: last substep's contacts drive the pre-wake pass at the
     // top of the next _integrateSolve (see below).
@@ -2168,8 +2305,25 @@ export class NativeEngine {
             const tx = -f.ny, ty = f.nx;
             const raCt = rax * ty - ray * tx, rbCt = rbx * ty - rby * tx;
             const kt = ima + imb + iia * raCt * raCt + iib * rbCt * rbCt;
+            // 1.79: manifold identity. Pair key = the two body ordinals
+            // (order-independent). The point is carried in the local frame
+            // of the SMALLER body: a box corner stays put in that frame
+            // while the pair creeps across the floor, so the entry survives
+            // the motion instead of being re-keyed by a world grid. The
+            // choice depends only on area and ordinal — both stable — so it
+            // cannot flip between substeps and change the frame under a
+            // live manifold.
+            const kb = a.isStatic ? b : (b.isStatic ? a
+              : (a.area < b.area || (a.area === b.area && a._ord < b._ord) ? a : b));
+            const kdx = f.px - kb.position.x, kdy = f.py - kb.position.y;
+            const kcx = kb._cos === undefined ? 1 : kb._cos, ksx = kb._sin || 0;
+            const lo = a._ord < b._ord ? a : b, hi = a._ord < b._ord ? b : a;
             contacts.push({
               _oa: a._ord, _ob: b._ord,
+              _manA: lo._ord,
+              _manB: hi._ord,
+              _manLx: kdx * kcx + kdy * ksx,
+              _manLy: -kdx * ksx + kdy * kcx,
               a, b, nx: f.nx, ny: f.ny, pen: f.pen, px: f.px, py: f.py,
               rax, ray, rbx, rby,
               imN: kn > 0 ? 1 / kn : 0, imT: kt > 0 ? 1 / kt : 0,
