@@ -228,7 +228,7 @@ const DICT = {
   'hub.whatsnew': ['本版更新', "What's New"],
   'hub.whatsnew.b1': ['导入超限重力会弹提示：说明会钳制到上限，确认后继续，取消就中止导入，场景原样不动', 'Importing out-of-range gravity now prompts: it explains the value will be clamped to the limit, continues on confirm, and aborts on cancel with the scene left alone'],
   'hub.whatsnew.b2': ['场景库和自动保存里的超限重力也不再丢弃，加载时直接钳制；钳制后的值同步到面板和场景数据', 'Library entries and autosaves with out-of-range gravity are no longer discarded — they load clamped, and the clamped value is synced to the panel and scene data'],
-  'hub.whatsnew.b3': ['全量测试 926 项通过；引擎 1.13.9；Impulse 求解器加持久接触流形，金字塔睡眠关首次侧滑从 2934 步推迟到 22364 步；旧回放会变', 'All 926 checks pass; engine 1.13.9; Impulse solver gains persistent contact manifolds — pyramid first slide (sleep off) moves from step 2934 to 22364; old replays will change'],
+  'hub.whatsnew.b3': ['全量测试 932 项通过；引擎 1.13.10；Impulse 求解器性能优化，三场景每秒步数提升 20% 以上；物理结果逐位不变，老回放仍逐位复现', 'All 932 checks pass; engine 1.13.10; Impulse solver performance pass — steps/sec up over 20% across three scenes; physics results are bit-identical and old replays still reproduce exactly'],
   'hub.rel.now': ['刚刚', 'just now'],
   'hub.rel.min': ['{n} 分钟前', '{n} min ago'],
   'hub.rel.hour': ['{n} 小时前', '{n} hr ago'],
