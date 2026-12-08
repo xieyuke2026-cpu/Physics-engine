@@ -191,7 +191,15 @@ export class NativeEngine {
     // substeps and steps.
     this._manifolds = new Map();
     this._manStamp = 0;
-    this._activePairs = new Set();
+    this._corrTouched = []; // 1.80: bodies the position correction moved this substep
+    this._anySolvable = false;
+    this._rigidScratch = [];   // 1.80: rigid constraints / hinges, built per substep
+    this._hingeScratch = [];
+    this._pairKeys = new Float64Array(64);
+    this._pairGens = new Uint32Array(64);
+    this._pairCap = 64;
+    this._pairGen = 0;
+    this._pairCount = 0;
     this._segPool = [];
     this._clusterRoot = new Map(); // hinge clusters: bodyId -> root id
   }
@@ -399,7 +407,6 @@ export class NativeEngine {
     this._clusterRoot.clear();
     this._manifolds.clear(); // 1.79: no bodies left to hold a manifold
     this._drag = null;
-    this._activePairs.clear();
     this._changed();
   }
 
@@ -1697,7 +1704,8 @@ export class NativeEngine {
       let byB = this._manifolds.get(c._manA);
       if (!byB) this._manifolds.set(c._manA, (byB = new Map()));
       let pair = byB.get(c._manB);
-      if (!pair) byB.set(c._manB, (pair = []));
+      c._newPair = pair === undefined;
+      if (pair === undefined) byB.set(c._manB, (pair = []));
       // Identity = nearest unused local anchor of this pair, within
       // MANIFOLD_TOL. A quantised bucket loses the contact the moment the
       // point crosses a bin edge (a 0.5px shift did it on a tilted box),
@@ -1751,6 +1759,26 @@ export class NativeEngine {
       if (Math.hypot(tmp.x, tmp.y) > 0.6) { this._wake(sleeper); }
     }
     const ITER = 30;
+    let rigidCons = null, hingeList = null;
+    if (this._cons.size) {
+      rigidCons = this._rigidScratch;
+      rigidCons.length = 0;
+      for (const c of this._cons.values()) if (c.stiffness >= 0.99) rigidCons.push(c);
+    }
+    if (this._hinges.size) {
+      hingeList = this._hingeScratch;
+      hingeList.length = 0;
+      for (const hg of this._hinges.values()) hingeList.push(hg);
+    }
+    // 1.80: a contact between two immovable bodies (static / asleep) has
+    // zero effective mass, and every solve pass returns on it without
+    // touching a velocity. A settled scene is nothing but such contacts,
+    // and it used to run all 30 sweeps (plus friction and correction)
+    // over them. The contact sweeps are skipped when no contact can move
+    // anything — provably the same result, since each skipped call was a
+    // no-op. Constraints and hinges still get their 30 passes: they are
+    // solved by this loop and are not part of the contact sweep.
+    const solvable = this._anySolvable;
     for (let it = 0; it < ITER; it++) {
       // 1.12.10: symmetric Gauss-Seidel — alternate the contact order
       // every iteration. One-directional sweeps systematically favour
@@ -1760,12 +1788,16 @@ export class NativeEngine {
       // direction cancels the bias. Measured on the cradle preset
       // (middle-body worst deviation, 600 steps): 184 -> 31 combined
       // with the iteration raise below; flat ~45 out to 3600 steps.
-      if (it % 2 === 0) { for (const c of contacts) this._solveContact(c, h, it === 0); }
-      else { for (let ci = contacts.length - 1; ci >= 0; ci--) this._solveContact(contacts[ci], h, false); }
+      if (solvable) {
+        if (it % 2 === 0) { for (const c of contacts) this._solveContact(c, h, it === 0); }
+        else { for (let ci = contacts.length - 1; ci >= 0; ci--) this._solveContact(contacts[ci], h, false); }
+      }
       // Rigid constraints only: soft ones are Hooke forces, solved
-      // once per substep in _applySpringForces (see below).
-      for (const c of this._cons.values()) if (c.stiffness >= 0.99) this._solveConstraint(c);
-      for (const hg of this._hinges.values()) this._solveHinge(hg);
+      // once per substep in _applySpringForces (see below). Both lists
+      // are built once per substep: the Map iterators were re-created
+      // 30 times per substep even when there was nothing to solve.
+      if (rigidCons) for (let i = 0; i < rigidCons.length; i++) this._solveConstraint(rigidCons[i]);
+      if (hingeList) for (let i = 0; i < hingeList.length; i++) this._solveHinge(hingeList[i]);
     }
     // 1.79: one friction-only relaxation sweep after the iteration loop.
     // Creep is a TANGENTIAL residual, and the last thing the loop does is
@@ -1804,6 +1836,8 @@ export class NativeEngine {
     // step 3440 past 12000). Rotating the correction into the body keeps
     // the geometry honest — the residual becomes tilt, which the velocity
     // solve and friction then hold.
+    const touched = this._corrTouched;
+    if (touched.length) touched.length = 0;
     for (const c of contacts) {
       const ima = this._invM(c.a), imb = this._invM(c.b);
       if (ima + imb <= 0) continue;
@@ -1813,6 +1847,8 @@ export class NativeEngine {
       if (kn <= 0) continue;
       const corr = (Math.max(c.pen - 0.6, 0) * 1) / kn;
       if (corr <= 0) continue;
+      if (!c.a.isStatic && !c.a.isSleeping) touched.push(c.a);
+      if (!c.b.isStatic && !c.b.isSleeping) touched.push(c.b);
       if (!c.a.isStatic && !c.a.isSleeping) {
         c.a.position.x -= c.nx * corr * ima; c.a.position.y -= c.ny * corr * ima;
         c.a.angle -= iia * raCn * corr;
@@ -1853,12 +1889,10 @@ export class NativeEngine {
       if (best) this._emit('impact', { a: this._label(best.a), b: this._label(best.b), speed: -best.preVn });
     }
     this._prevContacts = contacts;
-    for (const b of this._byId.values()) {
-      // 1.12.5: sleeping bodies cannot have moved during this substep
-      // (integration, impulses and position correction all skip them,
-      // and host-side moves call _syncShape themselves) — skip them.
-      if (!b.isStatic && !b.isSleeping) this._syncShape(b);
-    }
+    // 1.80: only the bodies the position correction moved need a re-bake —
+    // impulses change velocities, not poses, and sleeping/static bodies
+    // cannot have moved. The pass below covers them.
+    for (let i = 0; i < this._corrTouched.length; i++) this._syncShape(this._corrTouched[i]);
     // Sleeping bookkeeping — Matter-style SMOOTHED motion: the metric is
     // an exponentially decaying max of v² + ω², so a single solver nudge
     // in a pile cannot reset the fuse (the pre-1.43 rule — instantaneous
@@ -1959,18 +1993,13 @@ export class NativeEngine {
         } else b.sleepCounter = 0;
       }
     }
-    // Collision-start events.
+    // Collision-start events: a pair is new when it carried no contact last
+    // substep (see _newPair above), so no per-contact key string is built.
     if (this._collisionCbs.length) {
-      const now = new Set();
       for (const c of contacts) {
-        const key = c.a.plugin.pe.id < c.b.plugin.pe.id
-          ? `${c.a.plugin.pe.id}|${c.b.plugin.pe.id}` : `${c.b.plugin.pe.id}|${c.a.plugin.pe.id}`;
-        now.add(key);
-        if (!this._activePairs.has(key)) {
-          for (const cb of this._collisionCbs) cb(c.a, c.b, { bodyA: c.a, bodyB: c.b });
-        }
+        if (!c._newPair) continue;
+        for (const cb of this._collisionCbs) cb(c.a, c.b, { bodyA: c.a, bodyB: c.b });
       }
-      this._activePairs = now;
     }
   }
 
@@ -2279,15 +2308,19 @@ export class NativeEngine {
         }
       }
     }
-    const seen = new Set();
+    this._pairGen = this._pairGen >= 0xfffffff0 ? 1 : this._pairGen + 1;
+    this._pairCount = 0;
     const contacts = [];
+    let anySolvable = false;
     for (const cell of grid.values()) {
       for (let i = 0; i < cell.length; i++) {
         for (let j = i + 1; j < cell.length; j++) {
+          // Bodies are pushed into cells in ascending index order, so a
+          // cell's list is ascending and i < j implies ia < ib. The pair
+          // key (indexA * 2^21 + indexB) relies on that: without it the
+          // same pair would hash differently depending on visit order.
           const ia = cell[i], ib = cell[j];
-          const key = ia < ib ? ia * 1000000 + ib : ib * 1000000 + ia;
-          if (seen.has(key)) continue;
-          seen.add(key);
+          if (this._pairSeen(ia, ib)) continue;
           const a = arr[ia], b = arr[ib];
           if (a.isStatic && b.isStatic) continue;
           if (a.isSleeping && b.isSleeping) continue;
@@ -2299,6 +2332,7 @@ export class NativeEngine {
             const rax = f.px - a.position.x, ray = f.py - a.position.y;
             const rbx = f.px - b.position.x, rby = f.py - b.position.y;
             const ima = this._invM(a), imb = this._invM(b);
+            if (ima + imb > 0) anySolvable = true;
             const iia = this._invI(a), iib = this._invI(b);
             const raCn = rax * f.ny - ray * f.nx, rbCn = rbx * f.ny - rby * f.nx;
             const kn = ima + imb + iia * raCn * raCn + iib * rbCn * rbCn;
@@ -2338,6 +2372,7 @@ export class NativeEngine {
                     + (b.velocity.y + b.angularVelocity * rbx - (a.velocity.y + a.angularVelocity * rax)) * f.ny,
               biasVel: 0, accN: 0, accT: 0,
               wakeTouch: a.isSleeping !== b.isSleeping,
+              _newPair: false,
             });
           }
         }
@@ -2351,7 +2386,47 @@ export class NativeEngine {
     // time at ~800 bodies). Same deterministic contract: pair order,
     // then contact point.
     contacts.sort((c1, c2) => (c1._oa - c2._oa) || (c1._ob - c2._ob) || (c1.px - c2.px) || (c1.py - c2.py));
+    this._anySolvable = anySolvable;
     return contacts;
+  }
+
+  /** Pair dedupe for _collide(): true when this (indexA, indexB) pair was
+   *  already visited in this pass. Open addressing over two typed arrays
+   *  with a per-pass generation stamp, so a pass allocates nothing; keys
+   *  are indexA * 2^21 + indexB, exact in a double for any realistic body
+   *  count. The table doubles past half load, so probing always ends. */
+  _pairSeen(ia, ib) {
+    const cap = this._pairCap;
+    const key = ia * 2097152 + ib;
+    let h = ((ia * 2654435761 + ib * 40503) >>> 0) & (cap - 1);
+    const keys = this._pairKeys, gens = this._pairGens, gen = this._pairGen;
+    for (let probes = 0; probes <= cap; probes++) {
+      if (gens[h] !== gen) {
+        gens[h] = gen; keys[h] = key;
+        if (++this._pairCount * 2 > cap) this._growPairSet();
+        return false;
+      }
+      if (keys[h] === key) return true;
+      h = (h + 1) & (cap - 1);
+    }
+    return false;
+  }
+
+  _growPairSet() {
+    const oldKeys = this._pairKeys, oldGens = this._pairGens;
+    const oldCap = this._pairCap, gen = this._pairGen;
+    const cap = oldCap * 2;
+    this._pairCap = cap;
+    this._pairKeys = new Float64Array(cap);
+    this._pairGens = new Uint32Array(cap);
+    for (let i = 0; i < oldCap; i++) {
+      if (oldGens[i] !== gen) continue;
+      const key = oldKeys[i];
+      const ia = Math.floor(key / 2097152), ib = key % 2097152;
+      let h = ((ia * 2654435761 + ib * 40503) >>> 0) & (cap - 1);
+      while (this._pairGens[h] === gen) h = (h + 1) & (cap - 1);
+      this._pairGens[h] = gen; this._pairKeys[h] = key;
+    }
   }
 
   _narrow(a, b) {
