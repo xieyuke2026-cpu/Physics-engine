@@ -14,8 +14,8 @@
 
 | 组件 | 版本 | 单一事实源 |
 |---|---|---|
-| MotionLab（应用） | 1.60 | `js/ui.js` 的 `APP_VERSION` |
-| PhysicsEngine（2D 核心） | 1.13.3 | `js/engine/physics-engine.js` 的 `VERSION` / `PhysicsEngine.VERSION` |
+| MotionLab（应用） | 1.80 | `js/ui.js` 的 `APP_VERSION` |
+| PhysicsEngine（2D 核心） | 1.13.10 | `js/engine/physics-engine.js` 的 `VERSION` / `PhysicsEngine.VERSION` |
 | PF 引擎（平台格斗） | 1.1.0 | `js/pf/pf-config.js` 的 `PF_VERSION` / `PFEngine.VERSION` |
 | PhysicsEngine3D（3D 核心） | 1.0.0 | `js/engine/physics-engine-3d.js` 的 `VERSION` |
 | Matter.js（vendored） | 0.20.0 | 运行时读 `Matter.version`，不写死 |
@@ -40,7 +40,7 @@
 <script src="vendor/matter.min.js"></script>
 <script type="module">
   import { PhysicsEngine, VERSION } from './js/engine/physics-engine.js';
-  console.log(VERSION); // '1.12.3'
+  console.log(VERSION); // '1.13.10'
 </script>
 ```
 
@@ -120,7 +120,7 @@ lockRotation, vx, vy, label, userData }`——全部可序列化；`describeBody
 - 实例带 `backendId`，可随时读出当前求解器。
 - `active` 与 `experimental` 都可构造（experimental 请宿主如实标注）；请求 planned 或未知的后端会**抛错**（消息写明状态），不静默回退：换求解器会改变模拟结果，宿主必须知情。
 - 后端契约：后端须实现本类全部公开表面（物体 / 约束 / 铰链管理、流体 / 风场 / 磁力区域、固定步长 `advance`、快照、空间查询、种子随机流）。宿主只对这套 API 编程、不碰后端内部——MotionLab 1.41 已按此契约接入：设置里的后端选择器切换即以当前场景在新求解器上重建世界并重演，宿主代码零改动。
-- Native 求解器要点（1.12.0）：顺序冲量 + 热启动、SAT + 参考面裁剪接触、休眠；力模型与马达按固定步踢一次（与子步数无关）；子步下限 2（单子步时高塔堆叠欠阻尼）；已知弱项：10 层单列高塔仍会倒、位置修正只做线性部分。专属行为测试见 `tests/native-tests.mjs`。
+- Native 求解器要点（1.12.0，1.13.9 起带持久接触流形）：顺序冲量 + 热启动、SAT + 参考面裁剪接触、休眠；力模型与马达按固定步踢一次（与子步数无关）；子步下限 2（单子步时高塔堆叠欠阻尼）。1.13.9 起接触按「体对 + 较小体局部锚点」跨步保留，法向/切向累积冲量跨子步跨步沿用、分离即剔除；穿透修正改成在接触点上带旋转的位置冲量，循环末尾再走一趟纯摩擦松弛——老式修正只平移、忽略力臂，略倾斜的箱子会被单角顶起、每子步攒一点横向偏移，这正是静止抖动的主因。当前已知弱项：**睡眠关掉时** 10 层单列高塔（40px 方块）仍会倒，首次横移超 20px 约在 1144 步、2000 步内完全塌下；6 行金字塔关睡眠的首次侧滑已推迟到 22364 步。睡眠开着时两者都稳（10 层单列 20000 步位移 <0.1px，全部睡着）。专属行为测试见 `tests/native-tests.mjs`、`tests/native-blocksolver-tests.mjs`。
 - **宿主契约（1.12.1）**：每个刚体——圆也不例外——必须暴露非空 `vertices` 并随位姿更新；宿主渲染器按顶点路径绘制每个刚体。1.12.0 的 Native 圆曾给出空 `vertices`，导致线上画布只剩网格而物理照常（引擎测试不渲染、应用冒烟不在 Native 下验绘制，两头漏检）——MotionLab 侧另有应用级 `tests/native-render.mjs` 守这条线。
 - **Native 健壮性（1.12.2）**：参考面裁剪容忍 0/1 点退化线段（精确对齐的堆叠曾让大场景中途崩溃冻结）；休眠改平滑运动量 + 支撑记忆；热启动冲量只在首个子步施加（重复施加是按子步数放大的能量泄漏）。
 - **孤儿睡眠体唤醒（1.12.3，双后端）**：睡眠体不吃重力，若无人复查支撑，删掉塔底或拖走支撑物会让上方整塔永远悬空。两后端每 15 个固定步运行支撑探测 `_wakeOrphans`：睡眠动态体若失去全部支撑即被唤醒——支撑指接触链（包围盒外扩 3 px 连通）到达非睡眠体（静态体计入锚点；注意 Matter 会把静态体也标记为休眠）、约束/铰链挂载、或流体区域重叠；零重力/重力关闭时探测豁免。
@@ -295,6 +295,13 @@ Matter 碰撞组——同一台机器的零件互不碰撞、可互相穿过，�
   'native' })` 直接构造；从零编写的顺序冲量求解器覆盖全部公开接口
   （堆叠/休眠/铰链马达/真实浮力/磁力/引力/阵风/快照/种子随机），力模型
   按固定步踢一次、子步下限 2；专属行为测试 43 项（tests/native-tests.mjs）
+- 1.13.10 — 性能阶段（MotionLab 1.80）：没有可解接触时整段跳过接触扫描（静止场景里不可动物体之间的接触有效质量为零，此前每子步空跑 30 轮迭代）；约束/铰链的 Map 遍历从每轮迭代一次降到每子步一次；碰撞开始回调改用持久接触流形查上一子步是否已接触，不再每个接触点拼字符串查集合；求解后只重算被位置修正真正移动过的物体形状；宽相去重改零分配开放寻址表（键 `ia*2^21+ib`，代际戳）。实测：金字塔 40.3 → 24.5 µs/步（1.64×）、保龄球 1.45×、浮力池 1.41×；22 预设 × 2 后端 × 睡眠开/关共 88 组各跑 600 步，位姿与速度的原始浮点位哈希与 1.13.9 逐字节一致。**物理结果逐位不变，1.79 及之后录的回放仍逐位复现。**新增测量工具 `tests/perf-bench.mjs` / `tests/perf-loop.mjs`（不进 CI）。
+- 1.13.9 — 持久接触流形（MotionLab 1.79）：接触按「体对 + 较小体局部锚点」跨步识别（容差 6px，每对最多 8 条），法向/切向累积冲量跨子步跨步保留、每轮迭代用上一轮冲量暖启动，分离即剔除；穿透修正改为在接触点施加带旋转的位置冲量（`kn = ima + imb + iia·raCn² + iib·rbCn²`，系数 1.0），循环末尾加一趟纯摩擦松弛；快照携带流形（按 body id），缺字段的老快照按空流形读入。实测（6 行 46px 金字塔、睡眠关）：首次侧滑（>20px）2934 → 22364 步（7.6 倍），倒塌 5985 → 27523 步，20000 步最大横移 17.44px；金字塔每步耗时 +3%，201 体混合堆快 15%。**求解数值有变：1.13.8 及之前录的回放不再逐位复现**（能播，走位会漂）。
+- 1.13.8 — 风场编辑失效 `fluidFlow` 缓存（MotionLab 1.78）：`addWind` / `updateWind` / `removeWind` / `clearWinds` 都会清掉 `_fluidFlow`（Matter 与 Impulse 双后端）；此前暂停时改了风，`fluidFlow(id)` 仍返回旧流速，要等下一步才刷新。求解数值不变。
+- 1.13.7 — 场景校验与求解健壮性（MotionLab 1.76 / 1.77）：`validateScene()` 改为返回 `{ ok, errors, warnings, scene }`；重力越界由「拒绝」改为「钳制到 ±MAX_GRAVITY 并返回 `gravity-clamped` 警告」（1.77，导入端弹确认、存储路径静默钳制）。Matter `step()` 改走 `_stepOnce`，与 `advance()` 在同样 dt 下一致（引力/磁力/马达/孤儿唤醒探测/发射器不再被跳过，也不再一步跑完整步）；万有引力软化加 1 px² 下限，两体重合不再除零；Native 宽相跳过非有限包围盒（避免 `Math.floor(Infinity/CELL)` 死循环把整页卡住）；密度/质量/摩擦/空气阻力/弹性 setter 忽略非有限输入，摩擦与弹性同时钳在 ≥0。1.76 改了求解路径，1.75 及之前录的回放可能漂移；1.77 只影响被钳制的场景。
+- 1.13.6 — 区域就地更新与缓存失效（MotionLab 1.75）：`updateFluid` / `updateWind` / `updateEmitter` 改为就地更新、保持 Map 顺序（即区域 z 序），不再「删了重加」把下层区域抬到上层之上并抢走点选；`_fluidFlow` 随 `removeFluid` / `updateFluid` / `clear()` 失效。求解数值不变。
+- 1.13.5 — 声明与实现对齐（MotionLab 1.72）：`raycast` 统一为 `RayHit[]`（按 `distance` 升序，无命中返回 `[]`），`RayHit` 改为 `{ id, body, point, distance }`；`step(dtMs?, speed?): void`（按毫秒推进、内部按固定步切分、上限 50ms）与 `stepOnce(): void` 声明改对；Native 补轨道测试并注明默认 `frictionAir: 0.01` 会让轨道衰减。求解数值不变。
+- 1.13.4 — 2×2 联立求解转正（MotionLab 1.71）：1.70 fork 里的法向 + 摩擦 2×2 块求解合入 `NativeEngine`，fork 后端与注册表条目删除（`BACKENDS` 回到 matter / native 两个），睡眠开关留在应用层。实测（睡眠关）：金字塔首次侧滑约 2934 步、彻底翻约 6000 步；两盒叠放 2400 步横移 12.0px。求解数值有变，1.13.3 及之前的回放不再逐位复现。
 - 1.13.3 — 真弹簧：胡克力模型（MotionLab 1.68 弹簧约束升级）：此前软约束（stiffness < 1）进 30 次迭代求解器，每子步收敛成刚杆——悬吊探针实测 600 步零穿越，刚度 0.05→0.85、阻尼 0→0.5 毫无差别，弹簧名不副实。现 stiffness < 0.99 的约束不再迭代求解，改每子步施一次胡克力 F = −k·C − c·vn，k = stiffness × 0.22，c = damping × √(k/约化质量倒数），使 damping = 1 对任何弹簧/质量组合都近临界；0.99 以上仍走迭代求解、杆行为零回归（`_solveConstraint` 一字未动）。Impulse 在积分前施力（辛欧拉）；Matter 侧软约束不再建 M.Constraint、只留描述符，力在 `_subStep` 按 dt/fixedDt 缩放（`step()` 路径亦覆盖——曾漏在 `_stepOnce` 里被门面测试抓到）。实测：悬吊下垂 31.4/7.2/3.4/1.9px（刚度 0.05/0.22/0.5/0.85，恰为 g·m/k 平衡），阻尼 0 到 600 步仍在晃（晚期振幅 3.6–6.1px）、0.5 以上停稳；双后端下垂差 ≤0.5px、晚期振幅差 ≤0.2px。蹦床预设重调（网簧 0.22→0.85、落体密度降至 0.001）：浅 V 链的张力放大使旧参数在任何真实弹簧模型下都塌到底（最低体 538px），重调后网面承托且真回弹约 120px。新增 `setConstraintProp(id, key, value)`（刚度/阻尼/自然长度，跨软硬边界 live 切换表示；门面以 `Matter.Composite.allConstraints` 计数验证）。稳定性角落：r=3 小球拉长 300px 的 0.98 弹簧峰值速度 2278 但逐窗衰减、有界，非失控。求解数值有变，旧回放不再逐比特复现。引擎测试 +6、Native 测试 +7、门面 +4。
 - 1.13.2 — 快照保真：拖拽状态、子步 deltaTime、睡眠计数与暖启动冲量（MotionLab 1.67 回放 scrub 修复）：Ryan 报中型场景边拖边录、回放 scrub 后判定偏离。快照此前不带拖拽状态，scrub 恢复后拖拽伺服/约束消失、后续 drag 事件被 `world.dragging` 门禁丢弃；现快照带 drag 字段，Matter 侧连同原始抓取偏移与求解器跟踪的 angleB 一起恢复（angleB 滞后于物体角度，只恢复偏移会把抓取点甩偏数像素），Impulse 侧恢复伺服目标点。另三处 Matter 状态缺失一并补齐：建体时锁定 deltaTime 为子步 delta（否则 setVelocity 按 baseDelta 缩放、positionPrev 差一倍、次步即偏 0.0018px）；sleepCounter 与 constraintImpulse（postSolveAll 只衰减不归零）随快照走。实测：无拖拽 60 步恢复从偏离变精确，中途拖拽 scrub 双后端哈希一致，杆约束/铰链恢复亦精确。已知剩余限制：接触暖启动冲量在 Matter pairs 表里、未序列化，极混乱场景 scrub 后仍可能翻转睡眠/唤醒阈值。求解数值不变（发射器生成速度实测新旧一致），旧回放不受影响；旧快照缺新字段时按无拖拽恢复。引擎测试 +6、Native 测试 +4。
 - 1.13.1 — Native 睡姿与接触偏置封顶（MotionLab 1.66 牛顿摆睡姿）：刚性连杆/铰链连到固定锚点算作睡眠支撑，单锚点悬吊体偏离重力轴 2° 以上禁止入睡（双锚点除外）；回弹与 Baumgarte 偏置只在接触诞生时触发（暖启动缓存判存活）、总量不超过接近速度——此前偏置可超过接近速度，每拍给静触链条泵能量（关睡眠 KE 0.1 → 9087）；唤醒接触重定基从「仅接近速度 >12」放宽到全部唤醒接触（取代 1.12.12 的分档：重定基对仍睡着的物体是空操作，须先被冲击唤醒）。牛顿摆漂移：关睡眠 235 → 19、开睡眠 45 → 3，五球 5247 步全睡、最大倾角 0.71°；楔子/金字塔/摆动旧测试全过。求解数值有变，≤1.13.0 录的回放不再逐比特复现；Native 测试 +3 项。
@@ -427,20 +434,22 @@ m.reset();                                          // 同配置重开一局
 
 ```bash
 python3 -m http.server 8000        # 本地预览 http://localhost:8000
-node tests/engine-tests.mjs        # PhysicsEngine 核心（140 项）
-node tests/native-tests.mjs        # Native 后端行为（53 项）
-node tests/native-render.mjs       # Native 下真实应用绘制 + 零窗口错误（7 项）
-node tests/run-tests.mjs           # 场景/逻辑（160 项）
-node tests/smoke.mjs               # 应用冒烟（91 项）
-node tests/nav-smoke.mjs           # 主界面/导航冒烟（39 项）
+node tests/engine-tests.mjs        # PhysicsEngine 核心（177 项）
+node tests/native-tests.mjs        # Impulse 后端行为（133 项）
+node tests/native-blocksolver-tests.mjs  # 2×2 块求解与持久接触流形（14 项）
+node tests/native-render.mjs       # Impulse 下真实应用绘制 + 零窗口错误（7 项）
+node tests/run-tests.mjs           # 场景/逻辑（308 项）
+node tests/smoke.mjs               # 应用冒烟（144 项）
+node tests/nav-smoke.mjs           # 主界面/导航冒烟（40 项）
 node tests/landing-smoke.mjs       # 落地页冒烟（18 项）
-node --expose-gc tests/soak.mjs    # 内存浸泡（17 项；漏加 --expose-gc 会误报堆暴涨）
-node tests/render-tests.mjs        # 渲染缓存（10 项）
+node tests/render-tests.mjs        # 渲染缓存（11 项）
 node tests/pf-smoke.mjs            # PF 引擎逻辑（27 项）
 node tests/pf-ui-smoke.mjs         # PF 界面冒烟（10 项）
 node tests/engine3d-tests.mjs      # 3D 核心（22 项）
 node tests/lab3d-smoke.mjs         # 3D 实验室冒烟（13 项）
-# 全量 607 项（MotionLab 1.44 / PhysicsEngine 1.12.3 时点）
+node tests/spread-model.mjs        # 流体铺展模型（8 项）
+node --expose-gc tests/soak.mjs    # 内存浸泡（17 项；漏加 --expose-gc 会误报堆暴涨）
+# 全量 932 项（MotionLab 1.80 / PhysicsEngine 1.13.10 时点）；上面 14 个套件就是 CI 跑的全部，soak 单独跑
 ```
 
 发布流程为静态文件直推 GitHub Pages；`version.json` 与入口资源的 `?v=`
