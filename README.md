@@ -1,9 +1,9 @@
 # MotionLab — 2D Physics Sandbox
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-![PhysicsEngine](https://img.shields.io/badge/PhysicsEngine-1.13.3-blue.svg)
+![PhysicsEngine](https://img.shields.io/badge/PhysicsEngine-1.13.10-blue.svg)
 ![Matter.js](https://img.shields.io/badge/Matter.js-0.20.0-lightgrey.svg)
-![Tests](https://img.shields.io/badge/tests-801%20passing-brightgreen.svg)
+![Tests](https://img.shields.io/badge/tests-932%20passing-brightgreen.svg)
 
 [![MotionLab 演示 — 万有引力轨道：两颗行星在两两引力下绕恒星运行（动画轨迹为 PhysicsEngine 实时模拟数据，点击在线试玩）](docs/demo.svg)](https://xieyuke2026-cpu.github.io/Physics-engine/)
 
@@ -173,8 +173,9 @@ UI、物理引擎、场景管理三层分离：`ui.js` 不直接接触 Matter，
 
 ## 测试
 
-全量 **607 项**（13 个套件，Node 直接运行）：引擎核心 140、Native 后端 53 + 渲染 7、
-场景/逻辑 160、应用冒烟 91、导航 39、落地页 18、内存浸泡 17、渲染 10、PF 27+10、3D 22+13。
+全量 **932 项**（14 个套件，Node 直接运行）：引擎核心 177、Impulse 后端 133 +
+块求解/持久流形 14 + 渲染 7、场景/逻辑 308、应用冒烟 144、导航 40、落地页 18、
+渲染缓存 11、PF 27+10、3D 22+13、流体铺展 8；另有内存浸泡 17 项（需 `--expose-gc`，单独跑）。
 逐项结果与历次定位记录见 [TEST-REPORT.md](TEST-REPORT.md)。
 
 ## 联系与反馈 / Contact & Feedback
